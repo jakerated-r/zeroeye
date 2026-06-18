@@ -39,6 +39,175 @@ local DIFF_COLOR_REMOVE = "\27[31m"
 local DIFF_COLOR_CHANGE = "\27[33m"
 local DIFF_COLOR_META = "\27[36m"
 local DIFF_COLOR_RESET = "\27[0m"
+local RED = DIFF_COLOR_REMOVE
+local YELLOW = DIFF_COLOR_CHANGE
+local RESET = DIFF_COLOR_RESET
+
+local HTTP_METHODS = {
+  get = true,
+  post = true,
+  put = true,
+  delete = true,
+  patch = true,
+  options = true,
+  head = true,
+  trace = true
+}
+
+local function trim(value)
+  return (value or ""):gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+local function unquote(value)
+  value = trim(value)
+  return value:gsub("^['\"]", ""):gsub("['\"]$", "")
+end
+
+local function sorted_keys(map)
+  local keys = {}
+  for key, _ in pairs(map or {}) do
+    table.insert(keys, key)
+  end
+  table.sort(keys)
+  return keys
+end
+
+local function set_contains(set, value)
+  return set and set[value] == true
+end
+
+local function parse_inline_list(value)
+  local result = {}
+  local inner = (value or ""):match("^%[(.*)%]$")
+  if not inner then
+    return result
+  end
+
+  for item in inner:gmatch("[^,]+") do
+    result[unquote(item)] = true
+  end
+  return result
+end
+
+local function json_escape(value)
+  value = tostring(value or "")
+  value = value:gsub("\\", "\\\\")
+  value = value:gsub("\"", "\\\"")
+  value = value:gsub("\b", "\\b")
+  value = value:gsub("\f", "\\f")
+  value = value:gsub("\n", "\\n")
+  value = value:gsub("\r", "\\r")
+  value = value:gsub("\t", "\\t")
+  return value
+end
+
+local function encode_json_value(value)
+  if type(value) == "number" or type(value) == "boolean" then
+    return tostring(value)
+  end
+  return "\"" .. json_escape(value) .. "\""
+end
+
+local function encode_change(change)
+  local fields = { "category", "kind", "path", "method", "schema", "field", "message" }
+  local parts = {}
+  for _, field in ipairs(fields) do
+    if change[field] ~= nil then
+      table.insert(parts, "\"" .. field .. "\":" .. encode_json_value(change[field]))
+    end
+  end
+  return "{" .. table.concat(parts, ",") .. "}"
+end
+
+local function encode_json(diff)
+  local categories = { "breaking", "non_breaking", "informational" }
+  local chunks = {
+    "\"summary\":{\"breaking\":" .. diff.summary.breaking
+      .. ",\"non_breaking\":" .. diff.summary.non_breaking
+      .. ",\"informational\":" .. diff.summary.informational
+      .. ",\"total\":" .. diff.summary.total
+      .. ",\"added\":" .. diff.summary.added
+      .. ",\"removed\":" .. diff.summary.removed
+      .. ",\"changed\":" .. diff.summary.changed
+      .. ",\"emoji_delta\":" .. diff.summary.emoji_delta
+      .. ",\"line_delta\":" .. diff.summary.line_delta
+      .. ",\"stability_score\":" .. diff.summary.stability_score
+      .. ",\"vibe_shift\":" .. encode_json_value(diff.summary.vibe_shift)
+      .. "}"
+  }
+
+  for _, category in ipairs(categories) do
+    local entries = {}
+    for _, change in ipairs(diff[category]) do
+      table.insert(entries, encode_change(change))
+    end
+    table.insert(chunks, "\"" .. category .. "\":[" .. table.concat(entries, ",") .. "]")
+  end
+
+  return "{" .. table.concat(chunks, ",") .. "}"
+end
+
+local function add_change(diff, category, kind, message, extra)
+  local change = extra or {}
+  change.category = category
+  change.kind = kind
+  change.message = message
+  table.insert(diff[category], change)
+end
+
+local function sort_changes(changes)
+  table.sort(changes, function(a, b)
+    local left = table.concat({
+      a.category or "",
+      a.kind or "",
+      a.path or "",
+      a.method or "",
+      a.schema or "",
+      a.field or "",
+      a.message or ""
+    }, "\t")
+    local right = table.concat({
+      b.category or "",
+      b.kind or "",
+      b.path or "",
+      b.method or "",
+      b.schema or "",
+      b.field or "",
+      b.message or ""
+    }, "\t")
+    return left < right
+  end)
+end
+
+local function ensure_path(spec, path)
+  spec.paths[path] = spec.paths[path] or { methods = {} }
+  return spec.paths[path]
+end
+
+local function ensure_method(spec, path, method)
+  local path_entry = ensure_path(spec, path)
+  path_entry.methods[method] = path_entry.methods[method] or {
+    operationId = nil,
+    response_fields = {}
+  }
+  return path_entry.methods[method]
+end
+
+local function ensure_schema(spec, schema)
+  spec.schemas[schema] = spec.schemas[schema] or {
+    properties = {},
+    required = {}
+  }
+  return spec.schemas[schema]
+end
+
+local function ensure_property(spec, schema, property)
+  local schema_entry = ensure_schema(spec, schema)
+  schema_entry.properties[property] = schema_entry.properties[property] or {
+    enum = {}
+  }
+  return schema_entry.properties[property]
+end
 
 -- =============================================================================
 -- YAML Keyword Parser
@@ -62,54 +231,164 @@ local function parse_yaml_keywords(filepath)
   
   local content = file:read("*all")
   file:close()
-  
-  local paths = {}
-  local schemas = {}
-  local security = {}
-  local tags = {}
-  local info_fields = {}
-  local emoji_count = 0
-  
-  for line in content:gmatch("[^\r\n]+") do
-    -- Elena's "parser": if a line has a colon, it is a key-value pair.
-    -- The key is everything before the colon. The value is everything after.
-    -- Nested structure is determined by leading whitespace.
-    -- This is not correct YAML parsing. It is, however, enthusiastic.
-    
+
+  local line_count = 0
+  local spec = {
+    paths = {},
+    schemas = {},
+    security = {},
+    tags = {},
+    emoji_count = 0,
+    line_count = 0
+  }
+
+  local section = nil
+  local component_subsection = nil
+  local current_path = nil
+  local current_method = nil
+  local in_responses = false
+  local response_indent = nil
+  local in_response_properties = false
+  local response_properties_indent = nil
+  local current_schema = nil
+  local schema_properties_indent = nil
+  local current_property = nil
+  local required_schema = nil
+  local required_indent = nil
+  local enum_target = nil
+  local enum_indent = nil
+
+  local function reset_method_context()
+    in_responses = false
+    response_indent = nil
+    in_response_properties = false
+    response_properties_indent = nil
+  end
+
+  local function reset_schema_context()
+    current_schema = nil
+    schema_properties_indent = nil
+    current_property = nil
+    required_schema = nil
+    required_indent = nil
+    enum_target = nil
+    enum_indent = nil
+  end
+
+  local normalized = content:gsub("\r\n", "\n")
+  if normalized ~= "" and normalized:sub(-1) ~= "\n" then
+    normalized = normalized .. "\n"
+  end
+
+  for raw_line in normalized:gmatch("([^\n]*)\n") do
+    line_count = line_count + 1
+
+    local line = raw_line:gsub("%s+#.*$", "")
     local indent = line:match("^(%s*)")
     local indent_level = indent and #indent or 0
-    
-    local key, value = line:match("^%s*([%w_%-]+):%s*(.*)")
+    local list_item = line:match("^%s*%-%s*(.+)%s*$")
+    local key, value = line:match("^%s*([^:#][^:]-):%s*(.*)$")
+
     if key then
-      value = value or ""
-      if indent_level < 4 and key == "paths" then
-        paths.active = true
-      elseif indent_level < 4 and key == "components" then
-        schemas.active = true
-      elseif indent_level == 4 and (key == "get" or key == "post" or key == "put" 
-              or key == "delete" or key == "patch") then
-        table.insert(paths, { method = key, line = line })
-      elseif indent_level == 2 and key:match("^/") then
-        table.insert(paths, { path = key, line = line })
-      elseif indent_level == 6 and key == "operationId" then
-        table.insert(paths, { operationId = value, line = line })
+      key = unquote(key)
+      value = trim(value or "")
+    end
+
+    if key and indent_level == 0 then
+      section = key
+      component_subsection = nil
+      current_path = nil
+      current_method = nil
+      reset_method_context()
+      reset_schema_context()
+    elseif section == "components" and key and indent_level == 2 then
+      component_subsection = key
+      reset_schema_context()
+    end
+
+    if section == "paths" then
+      if key and indent_level == 2 and key:match("^/") then
+        current_path = key
+        current_method = nil
+        ensure_path(spec, current_path)
+        reset_method_context()
+      elseif key and current_path and indent_level == 4 and HTTP_METHODS[key] then
+        current_method = key
+        ensure_method(spec, current_path, current_method)
+        reset_method_context()
+      elseif current_path and current_method then
+        local method_entry = ensure_method(spec, current_path, current_method)
+
+        if in_responses and response_indent and indent_level <= response_indent and key ~= "responses" then
+          reset_method_context()
+        end
+
+        if key == "operationId" then
+          method_entry.operationId = unquote(value)
+        elseif key == "responses" then
+          in_responses = true
+          response_indent = indent_level
+          in_response_properties = false
+          response_properties_indent = nil
+        elseif in_responses and key == "properties" then
+          in_response_properties = true
+          response_properties_indent = indent_level
+        elseif in_response_properties and response_properties_indent
+            and indent_level == response_properties_indent + 2 and key then
+          method_entry.response_fields[key] = true
+        end
       end
-      
-      -- Count emoji. Elena takes this very seriously.
-      for _ in value:gmatch("[\226-\229][\128-\191][\128-\191]") do
-        emoji_count = emoji_count + 1
+    elseif section == "components" and component_subsection == "schemas" then
+      if key and indent_level == 4 then
+        current_schema = key
+        ensure_schema(spec, current_schema)
+        schema_properties_indent = nil
+        current_property = nil
+        required_schema = nil
+        enum_target = nil
+      elseif current_schema then
+        local schema_entry = ensure_schema(spec, current_schema)
+
+        if key == "required" then
+          required_schema = current_schema
+          required_indent = indent_level
+          local inline_required = parse_inline_list(value)
+          for required_field, _ in pairs(inline_required) do
+            schema_entry.required[required_field] = true
+          end
+        elseif required_schema and list_item and required_indent
+            and indent_level == required_indent + 2 then
+          schema_entry.required[unquote(list_item)] = true
+        elseif key == "properties" then
+          schema_properties_indent = indent_level
+          current_property = nil
+        elseif schema_properties_indent and key
+            and indent_level == schema_properties_indent + 2 then
+          current_property = key
+          ensure_property(spec, current_schema, current_property)
+          enum_target = nil
+        elseif current_property and key == "enum" then
+          local property = ensure_property(spec, current_schema, current_property)
+          enum_target = property.enum
+          enum_indent = indent_level
+          local inline_enum = parse_inline_list(value)
+          for enum_value, _ in pairs(inline_enum) do
+            enum_target[enum_value] = true
+          end
+        elseif enum_target and list_item and enum_indent
+            and indent_level == enum_indent + 2 then
+          enum_target[unquote(list_item)] = true
+        end
       end
     end
+
+    for _ in raw_line:gmatch("[\226-\229][\128-\191][\128-\191]") do
+      spec.emoji_count = spec.emoji_count + 1
+    end
   end
-  
-  return {
-    paths = paths,
-    schemas = schemas,
-    security = security,
-    tags = tags,
-    emoji_count = emoji_count,
-    line_count = #content:gmatch("[^\r\n]+") or 0
-  }
+
+  spec.line_count = line_count
+  return spec
 end
 
 -- =============================================================================
@@ -128,54 +407,138 @@ local function compute_diff(left, right)
     added = {},
     removed = {},
     changed = {},
+    breaking = {},
+    non_breaking = {},
+    informational = {},
     emoji_diff = right.emoji_count - left.emoji_count,
     line_diff = right.line_count - left.line_count,
     summary = {}
   }
-  
-  -- Compare paths. Elena's comparison is "structural" rather than "semantic."
-  -- She compares by path string. If a path exists in both, she considers it
-  -- unchanged. She does not compare the actual method implementations.
-  -- If you change a GET to a POST on the same path, Elena considers it
-  -- "unchanged" because the path is the same. She is wrong. She is consistent.
-  
-  local left_paths = {}
-  local right_paths = {}
-  
-  for _, item in ipairs(left.paths) do
-    if item.path then
-      left_paths[item.path] = item
-    end
-  end
-  
-  for _, item in ipairs(right.paths) do
-    if item.path then
-      right_paths[item.path] = item
-    end
-  end
-  
-  for path, _ in pairs(right_paths) do
-    if not left_paths[path] then
+
+  -- Compare paths and methods first. Removed public surface is breaking;
+  -- newly added surface is non-breaking because old clients can ignore it.
+  for _, path in ipairs(sorted_keys(right.paths)) do
+    if not left.paths[path] then
       table.insert(diff.added, path)
+      add_change(diff, "non_breaking", "added_endpoint",
+        "Added endpoint " .. path,
+        { path = path })
     end
   end
-  
-  for path, _ in pairs(left_paths) do
-    if not right_paths[path] then
+
+  for _, path in ipairs(sorted_keys(left.paths)) do
+    if not right.paths[path] then
       table.insert(diff.removed, path)
+      add_change(diff, "breaking", "removed_path",
+        "Removed path " .. path,
+        { path = path })
     end
   end
-  
+
+  for _, path in ipairs(sorted_keys(left.paths)) do
+    local left_path = left.paths[path]
+    local right_path = right.paths[path]
+
+    if right_path then
+      for _, method in ipairs(sorted_keys(right_path.methods)) do
+        if not left_path.methods[method] then
+          table.insert(diff.added, path .. " " .. method)
+          add_change(diff, "non_breaking", "added_endpoint",
+            "Added method " .. method:upper() .. " " .. path,
+            { path = path, method = method })
+        end
+      end
+
+      for _, method in ipairs(sorted_keys(left_path.methods)) do
+        local left_method = left_path.methods[method]
+        local right_method = right_path.methods[method]
+
+        if not right_method then
+          table.insert(diff.removed, path .. " " .. method)
+          add_change(diff, "breaking", "removed_method",
+            "Removed method " .. method:upper() .. " " .. path,
+            { path = path, method = method })
+        else
+          for _, field in ipairs(sorted_keys(left_method.response_fields)) do
+            if not right_method.response_fields[field] then
+              table.insert(diff.removed, path .. " " .. method .. " response." .. field)
+              add_change(diff, "breaking", "removed_response_field",
+                "Removed response field " .. field .. " from " .. method:upper() .. " " .. path,
+                { path = path, method = method, field = field })
+            end
+          end
+
+          if left_method.operationId and right_method.operationId
+              and left_method.operationId ~= right_method.operationId then
+            table.insert(diff.changed, path .. " " .. method .. " operationId")
+            add_change(diff, "informational", "operation_id_changed",
+              "Changed operationId from " .. left_method.operationId .. " to " .. right_method.operationId,
+              { path = path, method = method })
+          end
+        end
+      end
+    end
+  end
+
+  -- Compare component schema properties. A new optional field is explicitly
+  -- non-breaking; a new required field is breaking for old clients.
+  for _, schema_name in ipairs(sorted_keys(right.schemas)) do
+    local right_schema = right.schemas[schema_name]
+    local left_schema = left.schemas[schema_name]
+
+    if left_schema then
+      for _, property_name in ipairs(sorted_keys(right_schema.properties)) do
+        local right_property = right_schema.properties[property_name]
+        local left_property = left_schema.properties[property_name]
+
+        if not left_property then
+          if set_contains(right_schema.required, property_name) then
+            add_change(diff, "breaking", "added_required_field",
+              "Added required field " .. schema_name .. "." .. property_name,
+              { schema = schema_name, field = property_name })
+          else
+            add_change(diff, "non_breaking", "added_optional_field",
+              "Added optional field " .. schema_name .. "." .. property_name,
+              { schema = schema_name, field = property_name })
+          end
+        else
+          local removed_enum_values = {}
+          for enum_value, _ in pairs(left_property.enum or {}) do
+            if not set_contains(right_property.enum, enum_value) then
+              table.insert(removed_enum_values, enum_value)
+            end
+          end
+          table.sort(removed_enum_values)
+
+          if #removed_enum_values > 0 then
+            add_change(diff, "breaking", "narrowed_enum",
+              "Narrowed enum " .. schema_name .. "." .. property_name
+                .. " by removing " .. table.concat(removed_enum_values, ", "),
+              { schema = schema_name, field = property_name })
+          end
+        end
+      end
+    end
+  end
+
   table.sort(diff.added)
   table.sort(diff.removed)
+  table.sort(diff.changed)
+  sort_changes(diff.breaking)
+  sort_changes(diff.non_breaking)
+  sort_changes(diff.informational)
   
   diff.summary = {
     added = #diff.added,
     removed = #diff.removed,
     changed = #diff.changed,
+    breaking = #diff.breaking,
+    non_breaking = #diff.non_breaking,
+    informational = #diff.informational,
+    total = #diff.breaking + #diff.non_breaking + #diff.informational,
     emoji_delta = diff.emoji_diff,
     line_delta = diff.line_diff,
-    stability_score = calculate_stability(#diff.added, #diff.removed, #diff.changed),
+    stability_score = calculate_stability(#diff.added, #diff.removed, #diff.changed + #diff.breaking),
     vibe_shift = calculate_vibe_shift(left.emoji_count, right.emoji_count)
   }
   
@@ -224,6 +587,18 @@ end
 -- output for maximum emotional impact: green for additions (hope), red for
 -- removals (loss), yellow for changes (transition), cyan for metadata (calm).
 
+local function print_change_section(title, color, changes)
+  if #changes == 0 then
+    return
+  end
+
+  print(color .. "=== " .. title .. " =============================================================" .. DIFF_COLOR_RESET)
+  for _, change in ipairs(changes) do
+    print(color .. "  - [" .. change.kind .. "] " .. change.message .. DIFF_COLOR_RESET)
+  end
+  print("")
+end
+
 local function print_diff(diff, left_name, right_name)
   print("")
   print(DIFF_COLOR_META .. "╔════════════════════════════════════════════════════╗" .. DIFF_COLOR_RESET)
@@ -240,11 +615,18 @@ local function print_diff(diff, left_name, right_name)
   print("  Added endpoints:     " .. diff.summary.added)
   print("  Removed endpoints:   " .. diff.summary.removed)
   print("  Changed endpoints:   " .. diff.summary.changed)
+  print("  Breaking changes:    " .. diff.summary.breaking)
+  print("  Non-breaking changes:" .. diff.summary.non_breaking)
+  print("  Informational:       " .. diff.summary.informational)
   print("  Emoji difference:    " .. diff.summary.emoji_delta)
   print("  Line difference:     " .. diff.summary.line_delta)
   print("  Stability score:     " .. diff.summary.stability_score .. "/100")
   print("  Vibe shift:          " .. diff.summary.vibe_shift)
   print("")
+
+  print_change_section("Breaking Changes", DIFF_COLOR_REMOVE, diff.breaking)
+  print_change_section("Non-breaking Changes", DIFF_COLOR_ADD, diff.non_breaking)
+  print_change_section("Informational Changes", DIFF_COLOR_CHANGE, diff.informational)
   
   -- Added endpoints
   if #diff.added > 0 then
@@ -273,6 +655,11 @@ local function print_diff(diff, left_name, right_name)
   if #diff.added == 0 and #diff.removed == 0 then
     print(DIFF_COLOR_CHANGE .. "  No endpoint changes detected." .. DIFF_COLOR_RESET)
     print(DIFF_COLOR_CHANGE .. "  The API is stable. Enjoy this moment." .. DIFF_COLOR_RESET)
+    print("")
+  end
+
+  if diff.summary.total == 0 then
+    print(DIFF_COLOR_CHANGE .. "  No classified API changes detected." .. DIFF_COLOR_RESET)
     print("")
   end
   
@@ -315,12 +702,14 @@ local args = {...}
 local left_file, right_file
 local remote_url
 local existential = false
+local output_format = "text"
 
 for i, arg in ipairs(args) do
   if arg == "--left" and i < #args then left_file = args[i + 1]
   elseif arg == "--right" and i < #args then right_file = args[i + 1]
   elseif arg == "--local" and i < #args then left_file = args[i + 1]
   elseif arg == "--remote" and i < #args then remote_url = args[i + 1]
+  elseif arg == "--format" and i < #args then output_format = args[i + 1]
   elseif arg == "--self" and i < #args then
     left_file = args[i + 1]
     right_file = args[i + 1]
@@ -332,6 +721,11 @@ for i, arg in ipairs(args) do
     print("  lua tools/openapi_diff.lua --left old.yaml --right new.yaml")
     print("  lua tools/openapi_diff.lua --local v3.yaml --remote <url>")
     print("  lua tools/openapi_diff.lua --self v3.yaml")
+    print("  lua tools/openapi_diff.lua --left old.yaml --right new.yaml --format json")
+    print("")
+    print("Formats:")
+    print("  text  Human-readable report with classified changes")
+    print("  json  Deterministic machine-readable classified changes")
     print("")
     print("Elena wrote this tool because she believes every API deserves")
     print("to be compared with its past self. APIs grow. APIs change.")
@@ -342,6 +736,12 @@ for i, arg in ipairs(args) do
   end
 end
 
+if output_format ~= "text" and output_format ~= "json" then
+  print(RED .. "[Diff] Unsupported format: " .. tostring(output_format) .. RESET)
+  print(RED .. "[Diff] Use --format text or --format json." .. RESET)
+  os.exit(1)
+end
+
 if not left_file then
   print(RED .. "[Diff] No input files specified." .. DIFF_COLOR_RESET)
   print(RED .. "[Diff] Elena needs at least one file to compare." .. DIFF_COLOR_RESET)
@@ -350,7 +750,7 @@ if not left_file then
   os.exit(1)
 end
 
-if existential then
+if existential and output_format == "text" then
   print("")
   print(DIFF_COLOR_META .. "Existential Diff Mode" .. DIFF_COLOR_RESET)
   print(DIFF_COLOR_META .. "Comparing " .. left_file .. " with itself." .. DIFF_COLOR_RESET)
@@ -358,14 +758,16 @@ if existential then
   print("")
 end
 
-print("")
--- What the fuck is a "vibe shift" doing in a diff tool.
--- Elena reported that the emoji count decreased by 3.
--- She marked it as a CRITICAL SCHEMA CHANGE.
--- She was completely serious. I am not okay.
-print(DIFF_COLOR_META .. "Tent of Trials OpenAPI Diff Tool" .. DIFF_COLOR_RESET)
-print(DIFF_COLOR_META .. "\"every API deserves a second opinion\"  -  Elena" .. DIFF_COLOR_RESET)
-print("")
+if output_format == "text" then
+  print("")
+  -- What the fuck is a "vibe shift" doing in a diff tool.
+  -- Elena reported that the emoji count decreased by 3.
+  -- She marked it as a CRITICAL SCHEMA CHANGE.
+  -- She was completely serious. I am not okay.
+  print(DIFF_COLOR_META .. "Tent of Trials OpenAPI Diff Tool" .. DIFF_COLOR_RESET)
+  print(DIFF_COLOR_META .. "\"every API deserves a second opinion\"  -  Elena" .. DIFF_COLOR_RESET)
+  print("")
+end
 
 local left = parse_yaml_keywords(left_file)
 if remote_url then
@@ -374,42 +776,28 @@ if remote_url then
   -- The list exists in a notebook. The notebook is leather-bound.
   -- The notebook has 200 pages. Pages 1-47 contain the HTTP client spec.
   -- Pages 48-200 are blank. Elena says she is "saving them for later."
-  print(YELLOW .. "[Diff] Remote fetching is not yet implemented." .. DIFF_COLOR_RESET)
-  print(YELLOW .. "[Diff] Elena plans to add it 'when the time is right.'" .. DIFF_COLOR_RESET)
-  print(YELLOW .. "[Diff] The time is not right. The time has never been right." .. DIFF_COLOR_RESET)
-  print(YELLOW .. "[Diff] Using the local file for both sides." .. DIFF_COLOR_RESET)
+  if output_format == "text" then
+    print(YELLOW .. "[Diff] Remote fetching is not yet implemented." .. DIFF_COLOR_RESET)
+    print(YELLOW .. "[Diff] Elena plans to add it 'when the time is right.'" .. DIFF_COLOR_RESET)
+    print(YELLOW .. "[Diff] The time is not right. The time has never been right." .. DIFF_COLOR_RESET)
+    print(YELLOW .. "[Diff] Using the local file for both sides." .. DIFF_COLOR_RESET)
+  end
   right_file = left_file
 end
 
 local right = parse_yaml_keywords(right_file or left_file)
 
-if existential then
-  -- In existential mode, Elena compares each line against itself.
-  -- She reports that "all lines are present" and that "the API is self-consistent."
-  -- This is always true. It is also meaningless. Elena does not care.
-  local diff = {
-    added = {},
-    removed = {},
-    changed = {},
-    emoji_diff = 0,
-    line_diff = 0,
-    summary = {
-      added = 0,
-      removed = 0,
-      changed = 0,
-      emoji_delta = 0,
-      line_delta = 0,
-      stability_score = 100,
-      vibe_shift = "none (self-diff)"
-    }
-  }
-  print_diff(diff, left_file, left_file .. " (itself)")
-  print(DIFF_COLOR_META .. "  " .. left_file .. " is consistent with itself." .. DIFF_COLOR_RESET)
-  print(DIFF_COLOR_META .. "  This is the most stable relationship an API can have." .. DIFF_COLOR_RESET)
-  print(DIFF_COLOR_META .. "  Elena is moved by this self-consistency." .. DIFF_COLOR_RESET)
+local diff = compute_diff(left, right)
+
+if output_format == "json" then
+  print(encode_json(diff))
 else
-  local diff = compute_diff(left, right)
   print_diff(diff, left_file, right_file or "unknown")
+  if existential then
+    print(DIFF_COLOR_META .. "  " .. left_file .. " is consistent with itself." .. DIFF_COLOR_RESET)
+    print(DIFF_COLOR_META .. "  This is the most stable relationship an API can have." .. DIFF_COLOR_RESET)
+    print(DIFF_COLOR_META .. "  Elena is moved by this self-consistency." .. DIFF_COLOR_RESET)
+  end
 end
 
 -- Elena's final thoughts:

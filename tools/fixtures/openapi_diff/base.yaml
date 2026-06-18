@@ -1,0 +1,46 @@
+openapi: 3.1.0
+info:
+  title: ZeroEye Fixture API
+  version: 1.0.0
+paths:
+  /orders:
+    get:
+      operationId: listOrders
+      responses:
+        "200":
+          description: Orders response
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  status:
+                    type: string
+  /trades:
+    post:
+      operationId: createTrade
+      responses:
+        "201":
+          description: Trade created
+  /legacy:
+    get:
+      operationId: getLegacy
+      responses:
+        "200":
+          description: Legacy response
+components:
+  schemas:
+    Order:
+      required:
+        - id
+      properties:
+        id:
+          type: string
+        status:
+          type: string
+          enum:
+            - open
+            - closed
+            - canceled
